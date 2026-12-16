@@ -5,6 +5,9 @@ if (( EUID != 0 )); then echo "Lancer avec sudo"; exit 1; fi
 NAME=${1:-TNTTimer1}
 URL=${2:-https://admin.touraine.tech/public/timer}
 USER_NAME=${TNT_USER:-tourainetech}
+WIFI_SSID=${TNT_WIFI_SSID:-TouraineTech}
+WIFI_PASSWORD=${TNT_WIFI_PASSWORD:-}
+WIFI_CONNECTION=${TNT_WIFI_CONNECTION:-TouraineTech-Hotspot}
 [[ $NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$ ]] || { echo 'Nom invalide'; exit 1; }
 [[ $URL =~ ^https?://[a-zA-Z0-9./:_?%=-]+$ ]] || { echo 'URL invalide'; exit 1; }
 id "$USER_NAME" >/dev/null || { echo "Créer le compte $USER_NAME dans Raspberry Pi Imager"; exit 1; }
@@ -14,7 +17,7 @@ BACKUP=/var/backups/tnt-timer/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$BACKUP"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y chromium labwc kanshi lightdm rpd-wayland-core openssh-server wlr-randr
+apt-get install -y chromium labwc kanshi lightdm rpd-wayland-core openssh-server wlr-randr network-manager
 for f in /usr/share/wayland-sessions/rpd-labwc.desktop /usr/share/dispsetup.sh; do
   [[ -f $f ]] || { echo "Composant Raspberry Pi OS absent: $f"; exit 1; }
 done
@@ -25,6 +28,50 @@ raspi-config nonint do_blanking 1
 systemctl enable --now ssh
 systemctl set-default graphical.target
 systemctl enable lightdm
+
+# Profil Wi-Fi système, disponible dès le démarrage (avant l'ouverture de session kiosque).
+# Ne jamais inscrire un mot de passe Wi-Fi dans ce script public ou dans l'historique shell.
+if [[ -z $WIFI_PASSWORD && -r /dev/tty ]]; then
+  printf 'Mot de passe Wi-Fi pour le hotspot « %s » (Entrée pour ignorer) : ' "$WIFI_SSID" > /dev/tty
+  IFS= read -r -s WIFI_PASSWORD < /dev/tty
+  printf '\n' > /dev/tty
+fi
+if [[ -n $WIFI_PASSWORD ]]; then
+  if (( ${#WIFI_PASSWORD} < 8 || ${#WIFI_PASSWORD} > 63 )); then
+    echo 'Le mot de passe Wi-Fi WPA2 doit contenir entre 8 et 63 caractères.' >&2
+    exit 1
+  fi
+  systemctl enable --now NetworkManager
+  # Créer ou actualiser la connexion persistante ; ne pas couper une éventuelle connexion SSH Wi-Fi.
+  # Le profil système NetworkManager est chargé au prochain démarrage.
+  # Mode 600 : seul root peut lire le mot de passe Wi-Fi.
+  WIFI_KEYFILE="/etc/NetworkManager/system-connections/tnt-timer-hotspot.nmconnection"
+  if [[ -f $WIFI_KEYFILE ]]; then cp -a "$WIFI_KEYFILE" "$BACKUP/"; fi
+  # Conserver l'UUID du profil existant pour des relances sans doublon.
+  UUID=$(nmcli -g connection.uuid connection show "$WIFI_CONNECTION" 2>/dev/null || true)
+  [[ -n $UUID ]] || UUID=$(cat /proc/sys/kernel/random/uuid)
+  export WIFI_KEYFILE UUID WIFI_CONNECTION WIFI_SSID WIFI_PASSWORD
+  python3 - <<'PYWIFI'
+import configparser, os, pathlib
+config=configparser.ConfigParser(interpolation=None)
+config.optionxform=str
+config['connection']={'id':os.environ['WIFI_CONNECTION'],'uuid':os.environ['UUID'],'type':'wifi','autoconnect':'true','autoconnect-priority':'100'}
+config['wifi']={'mode':'infrastructure','ssid':os.environ['WIFI_SSID']}
+config['wifi-security']={'key-mgmt':'wpa-psk','psk':os.environ['WIFI_PASSWORD']}
+config['ipv4']={'method':'auto'}
+config['ipv6']={'method':'auto'}
+p=pathlib.Path(os.environ['WIFI_KEYFILE'])
+with p.open('w') as f: config.write(f,space_around_delimiters=False)
+p.chmod(0o600)
+PYWIFI
+  unset WIFI_PASSWORD
+  nmcli connection load "$WIFI_KEYFILE"
+  echo "Connexion Wi-Fi $WIFI_CONNECTION enregistrée, activation automatique au démarrage."
+else
+  echo "Aucun mot de passe Wi-Fi fourni : configuration du hotspot ignorée."
+  echo "Pour un lancement non interactif, définir TNT_WIFI_PASSWORD dans l'environnement root."
+fi
+
 for f in /etc/lightdm/lightdm.conf "$HOME_DIR/.config/labwc/autostart" "$HOME_DIR/.config/kanshi/config"; do
   if [[ -e $f ]]; then cp -a --parents "$f" "$BACKUP"; fi
 done
