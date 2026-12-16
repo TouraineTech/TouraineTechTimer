@@ -13,11 +13,228 @@ WIFI_CONNECTION=${TNT_WIFI_CONNECTION:-TouraineTech-Hotspot}
 id "$USER_NAME" >/dev/null || { echo "Créer le compte $USER_NAME dans Raspberry Pi Imager"; exit 1; }
 HOME_DIR=$(getent passwd "$USER_NAME" | cut -d: -f6)
 GROUP=$(id -gn "$USER_NAME")
-BACKUP=/var/backups/tnt-timer/$(date +%Y%m%d-%H%M%S)
-mkdir -p "$BACKUP"
+BACKUP=/var/backups/tnt-timer/$(date +%Y%m%d-%H%M%S)-$$
+# --- Diagnostic et récupération avant toute utilisation d'APT ---
+die() { printf 'ERREUR : %s\n' "$*" >&2; exit 1; }
+warn() { printf 'ATTENTION : %s\n' "$*" >&2; }
+
+check_storage() {
+  printf '\n=== Vérification du stockage ===\n'
+  df -h / /var/lib/dpkg /boot/firmware
+  df -i / /var/lib/dpkg /boot/firmware
+  for path in / /var/lib/dpkg /boot/firmware; do
+    findmnt -T "$path" -o TARGET,SOURCE,FSTYPE,OPTIONS
+    opts=$(findmnt -n -T "$path" -o OPTIONS)
+    case ",$opts," in
+      *,ro,*) die "Le système de fichiers de $path est en lecture seule. Réparer hors ligne." ;;
+    esac
+  done
+  # Raspberry Pi OS récent : ne jamais mettre à jour le noyau sans la partition de démarrage.
+  mountpoint -q /boot/firmware || die "/boot/firmware n'est pas monté."
+  for f in /boot/firmware/config.txt /boot/firmware/cmdline.txt; do
+    [[ -s $f ]] || die "$f est absent ou vide. Restaurer sa sauvegarde avant de continuer."
+  done
+
+  # Seuils minimaux de sécurité ; APT vérifie ensuite les besoins réels de la mise à jour.
+  free_kib=$(df -Pk /var/lib/dpkg | awk 'END {print $4}')
+  free_inodes=$(df -Pi /var/lib/dpkg | awk 'END {print $4}')
+  [[ $free_kib =~ ^[0-9]+$ && $free_kib -ge 1048576 ]] ||
+    die "Moins de 1 Gio disponible pour APT. Libérer de l'espace avant de continuer."
+  [[ $free_inodes =~ ^[0-9]+$ && $free_inodes -ge 10000 ]] ||
+    die "Moins de 10 000 inodes disponibles pour APT."
+
+  if kernel_log=$(dmesg -T 2>/dev/null); then
+    printf '\nMessages relatifs au stockage (démarrage actuel) :\n'
+    printf '%s\n' "$kernel_log" |
+      grep -Ei 'mmc|ext4|I/O error|corrupt|buffer error' | tail -80 || true
+    if printf '%s\n' "$kernel_log" |
+      grep -Ei 'EXT4-fs (error|\([^)]*\):.*error)|Buffer I/O error|I/O error, dev|blk_update_request: I/O error|mmc[0-9].*(error -[0-9]+|timeout|timed out)|Remounting filesystem read-only' |
+      grep -Eiv 'error count since last fsck|initial error at time|last error at time' >/dev/null; then
+      die "Erreurs de stockage au démarrage actuel. Sauvegarder et vérifier la carte SD hors ligne ; aucune réparation sur une partition montée."
+    fi
+  else
+    warn "Impossible de lire dmesg ; vérifier manuellement les journaux du noyau."
+  fi
+
+  # Le compteur ext4 peut inclure des erreurs historiques, même après redémarrage.
+  root_source=$(findmnt -n -T / -o SOURCE)
+  root_device=$(basename "$(readlink -f "$root_source")")
+  if [[ -r /sys/fs/ext4/"$root_device"/errors_count ]]; then
+    errors=$(cat /sys/fs/ext4/"$root_device"/errors_count)
+    printf 'Compteur d’erreurs ext4 de / : %s\n' "$errors"
+    if [[ $errors =~ ^[0-9]+$ && $errors -gt 0 ]]; then
+      warn "Des erreurs ext4 ont été enregistrées. Vérifier la carte hors ligne avant usage en conférence."
+    fi
+  fi
+}
+
+prepare_dpkg() {
+  printf '\n=== Vérification et récupération de la base dpkg ===\n'
+  ls -lh /var/lib/dpkg/status* /var/backups/dpkg.status* 2>/dev/null || true
+  # Verrous POSIX identiques à ceux de dpkg/APT : ne jamais supprimer les fichiers lock.
+  # Le programme ne modifie status que sous les deux verrous.
+  python3 - /var/lib/dpkg /var/backups "$BACKUP" <<'PYDPKG'
+import fcntl
+import gzip
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+admin, system_backups, backup = map(pathlib.Path, sys.argv[1:])
+status = admin / 'status'
+saved = backup / 'dpkg'
+saved.mkdir(mode=0o700, exist_ok=True)
+locks = []
+deadline = time.monotonic() + 180
+
+def acquire(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o640)
+    while True:
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locks.append(fd)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise RuntimeError(f'Verrou {path} encore occupé après 180 s. Réessayer plus tard.')
+            print(f'Attente du verrou {path}...', flush=True)
+            time.sleep(3)
+
+def valid(data):
+    # Refuser une base vide/tronquée et vérifier sa syntaxe sans toucher à la base réelle.
+    if not data.strip() or not data.endswith(b'\n'):
+        return False, 'fichier vide ou dernière ligne incomplète'
+    with tempfile.TemporaryDirectory(dir=saved) as scratch:
+        pathlib.Path(scratch, 'status').write_bytes(data)
+        query = subprocess.run(
+            ['dpkg-query', '--admindir=' + scratch, '-W',
+             '-f=${binary:Package}\t${db:Status-Status}\n'],
+            capture_output=True, text=True, errors='replace',
+            env={**os.environ, 'LC_ALL': 'C'}
+        )
+        if query.returncode:
+            return False, query.stderr.strip()
+        if 'warning:' in query.stderr.lower():
+            return False, query.stderr.strip()
+        names = {line.split('\t', 1)[0].split(':', 1)[0]
+                 for line in query.stdout.splitlines()
+                 if '\t' in line and line.split('\t', 1)[1] not in ('not-installed', 'config-files')}
+        missing = {'dpkg', 'apt', 'base-files'} - names
+        if missing:
+            return False, 'paquets système absents : ' + ', '.join(sorted(missing))
+        return True, ''
+
+def read_candidate(path):
+    return gzip.decompress(path.read_bytes()) if path.suffix == '.gz' else path.read_bytes()
+
+try:
+    acquire(admin / 'lock-frontend')
+    acquire(admin / 'lock')
+    # Toujours conserver le fichier actuel, même corrompu, et status-old avant changement.
+    if status.exists():
+        shutil.copy2(status, saved / 'status.before')
+    old = admin / 'status-old'
+    if old.is_file():
+        shutil.copy2(old, saved / 'status-old.before')
+    ok, reason = valid(status.read_bytes() if status.is_file() else b'')
+    if ok:
+        print('Base dpkg valide ; aucune restauration nécessaire.')
+    else:
+        print(f'Base dpkg invalide : {reason}', file=sys.stderr)
+        candidates = ([old] if old.is_file() else []) + [
+            p for p in system_backups.glob('dpkg.status.*') if p.is_file()
+        ]
+        # Choisir la sauvegarde valide la plus récente, pas seulement la première disponible.
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for candidate in candidates:
+            try:
+                data = read_candidate(candidate)
+                ok, reason = valid(data)
+            except (OSError, EOFError, ValueError, zlib.error) as exc:
+                ok, reason = False, str(exc)
+            if not ok:
+                print(f'Sauvegarde ignorée : {candidate} ({reason})', file=sys.stderr)
+                continue
+            shutil.copy2(candidate, saved / ('source-' + candidate.name))
+            mode = stat.S_IMODE(status.stat().st_mode) if status.exists() else 0o644
+            fd, temp = tempfile.mkstemp(prefix='.status.tnt-', dir=admin)
+            try:
+                with os.fdopen(fd, 'wb') as output:
+                    os.fchmod(output.fileno(), mode)
+                    output.write(data)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temp, status)
+                dirfd = os.open(admin, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dirfd)
+                finally:
+                    os.close(dirfd)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            print(f'Base restaurée depuis {candidate}. Original conservé dans {saved}.')
+            print('Attention : une restauration ancienne peut ne pas refléter les derniers paquets installés.')
+            break
+        else:
+            raise RuntimeError('Aucune sauvegarde dpkg valide. Réparation manuelle ou réinstallation nécessaire.')
+    # Vérifier la vraie base, avec les éventuels journaux updates de dpkg, sans les effacer.
+    subprocess.run(['dpkg-query', '--admindir=' + str(admin), '-W'],
+                   stdout=subprocess.DEVNULL, check=True)
+except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+    print(f'ERREUR dpkg : {exc}', file=sys.stderr)
+    sys.exit(1)
+finally:
+    for fd in reversed(locks):
+        os.close(fd)
+PYDPKG
+}
+
+update_system() {
+  printf '\n=== Réparation des paquets et mise à jour complète ===\n'
+  # Attendre les verrous APT, préserver les fichiers de configuration locaux.
+  apt_options=(-o DPkg::Lock::Timeout=180
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
+
+  # Des paquets partiellement configurés peuvent nécessiter une réparation des dépendances.
+  if ! dpkg --force-confdef --force-confold --configure -a; then
+    warn "Configuration dpkg incomplète ; tentative de réparation des dépendances."
+  fi
+  apt-get "${apt_options[@]}" -y --no-remove --fix-broken install
+  dpkg --force-confdef --force-confold --configure -a
+  apt-get "${apt_options[@]}" check
+
+  # Mise à jour complète de la version actuelle de Raspberry Pi OS (pas de changement de distribution).
+  # Ne pas supprimer automatiquement de paquets ; si nécessaire, examiner la situation manuellement.
+  apt-get "${apt_options[@]}" -y --no-remove dist-upgrade
+  apt-get "${apt_options[@]}" -y --no-remove install chromium labwc kanshi lightdm rpd-wayland-core openssh-server wlr-randr network-manager
+  dpkg-query -W >/dev/null
+  apt-get "${apt_options[@]}" check
+  audit=$(dpkg --audit)
+  if [[ -n $audit ]]; then
+    printf '%s\n' "$audit" >&2
+    die "dpkg signale encore des anomalies. Ne pas poursuivre la configuration du timer."
+  fi
+  printf 'Mise à jour et intégrité des paquets vérifiées.\n'
+}
+
+# Contrôler le stockage avant de créer les sauvegardes et de modifier le système.
+check_storage
+# Dossier privé : les sauvegardes incluent potentiellement des identifiants Wi-Fi.
+install -d -m 700 "$BACKUP"
+cp -a --parents /boot/firmware/config.txt /boot/firmware/cmdline.txt "$BACKUP"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y chromium labwc kanshi lightdm rpd-wayland-core openssh-server wlr-randr network-manager
+prepare_dpkg
+update_system
+check_storage
 for f in /usr/share/wayland-sessions/rpd-labwc.desktop /usr/share/dispsetup.sh; do
   [[ -f $f ]] || { echo "Composant Raspberry Pi OS absent: $f"; exit 1; }
 done
@@ -31,7 +248,7 @@ systemctl enable lightdm
 
 # Profil Wi-Fi système, disponible dès le démarrage (avant l'ouverture de session kiosque).
 # Ne jamais inscrire un mot de passe Wi-Fi dans ce script public ou dans l'historique shell.
-if [[ -z $WIFI_PASSWORD && -r /dev/tty ]]; then
+if [[ -z $WIFI_PASSWORD ]] && ( : </dev/tty ) 2>/dev/null; then
   printf 'Mot de passe Wi-Fi pour le hotspot « %s » (Entrée pour ignorer) : ' "$WIFI_SSID" > /dev/tty
   IFS= read -r -s WIFI_PASSWORD < /dev/tty
   printf '\n' > /dev/tty
@@ -61,8 +278,17 @@ config['wifi-security']={'key-mgmt':'wpa-psk','psk':os.environ['WIFI_PASSWORD']}
 config['ipv4']={'method':'auto'}
 config['ipv6']={'method':'auto'}
 p=pathlib.Path(os.environ['WIFI_KEYFILE'])
-with p.open('w') as f: config.write(f,space_around_delimiters=False)
-p.chmod(0o600)
+import tempfile
+fd, temp = tempfile.mkstemp(prefix='.tnt-timer-', dir=p.parent)
+try:
+    with os.fdopen(fd, 'w') as f:
+        config.write(f,space_around_delimiters=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temp, p)
+finally:
+    if os.path.exists(temp):
+        os.unlink(temp)
 PYWIFI
   unset WIFI_PASSWORD
   nmcli connection load "$WIFI_KEYFILE"
@@ -72,7 +298,7 @@ else
   echo "Pour un lancement non interactif, définir TNT_WIFI_PASSWORD dans l'environnement root."
 fi
 
-for f in /etc/lightdm/lightdm.conf "$HOME_DIR/.config/labwc/autostart" "$HOME_DIR/.config/kanshi/config"; do
+for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/99-tnt-timer.conf "$HOME_DIR/.config/labwc/autostart" "$HOME_DIR/.config/kanshi/config"; do
   if [[ -e $f ]]; then cp -a --parents "$f" "$BACKUP"; fi
 done
 mkdir -p /etc/lightdm/lightdm.conf.d
@@ -155,4 +381,7 @@ EOF
 chown "$USER_NAME:$GROUP" "$HOME_DIR/.config/labwc/autostart" "$HOME_DIR/.config/kanshi/config"
 chmod 644 "$HOME_DIR/.config/labwc/autostart" "$HOME_DIR/.config/kanshi/config"
 lightdm --show-config
+if [[ -f /run/reboot-required ]]; then
+  echo "Le système demande un redémarrage suite aux mises à jour."
+fi
 printf '\nInstallation terminée. Sauvegardes : %s\nRedémarrer avec sudo reboot.\n' "$BACKUP"
