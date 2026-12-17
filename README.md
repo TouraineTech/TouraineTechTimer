@@ -27,7 +27,7 @@ La configuration de référence est un Raspberry Pi 4 avec Raspberry Pi OS **Boo
 Prévoir 9 Gio libres dans `/var/tmp`, un lecteur USB amovible et une carte de 32 Go. Installer les outils une fois, puis repérer la carte par comparaison avant et après insertion.
 
 ```bash
-sudo apt install curl coreutils diffutils util-linux xz-utils cloud-guest-utils parted e2fsprogs udev
+sudo apt install curl coreutils diffutils util-linux xz-utils cloud-guest-utils parted e2fsprogs udev python3 mount eject
 lsblk -e 7 -o NAME,SIZE,MODEL,SERIAL,TRAN,RM,MOUNTPOINTS
 ```
 
@@ -35,7 +35,7 @@ Le script accepte uniquement un disque entier `/dev/sdX` USB amovible (RM=1), in
 
 ### 2. Écrire et agrandir la carte
 
-Dans cet exemple uniquement, la carte est `/dev/sda`. Adapter le nom du disque. Démonter uniquement ses partitions montées, par exemple `sudo umount /dev/sda1` pour bootfs. Si le bureau remonte la carte pendant la préparation, désactiver le montage automatique pour la durée de l'opération et recommencer.
+Dans cet exemple, la carte est `/dev/sda`. Adapter le nom du disque. Fermer les fichiers et terminaux ouverts sur la carte. **Laisser la carte insérée, même si bootfs est monté.** Si le lecteur indique `0B` ou `No medium found`, retirer puis réinsérer la carte ou rebrancher le lecteur. Vérifier de nouveau le nom et la taille avec `lsblk` avant de relancer.
 
 ```bash
 curl -fSL https://raw.githubusercontent.com/TouraineTech/TouraineTechTimer/master/prepare-tnt-sd.sh -o prepare-tnt-sd.sh &&
@@ -44,7 +44,9 @@ curl -fSL https://raw.githubusercontent.com/TouraineTech/TouraineTechTimer/maste
 
 Le script utilise `2026-12-16-raspios-bookworm-arm64.img.xz` dans le dossier courant si elle existe, sinon il télécharge [l'archive officielle](https://downloads.raspberrypi.com/raspios_oldstable_arm64/images/raspios_oldstable_arm64-2026-12-16/2026-12-16-raspios-bookworm-arm64.img.xz). Il vérifie son SHA256 et la taille décompressée avant de demander de saisir `EFFACER /dev/sda` (adapter au disque). Les fichiers temporaires sont supprimés à la sortie.
 
-Il écrit l'image, compare les octets relus, agrandit la partition 2 avec `growpart` puis ext4 avec `resize2fs`. Il contrôle ext4 hors ligne avant et après l'agrandissement et compare les deux versions de `/etc/passwd`. En cas d'échec, ne pas démarrer sur une carte partiellement préparée. Après le message « Carte vérifiée », éjecter la carte proprement.
+Après confirmation uniquement, le script démonte les partitions du disque sélectionné montées sous `/run/media/<utilisateur>/<volume>` ou `/media/<utilisateur>/<volume>`. Il refuse les montages hors de ces dossiers, les montages multiples, le swap actif et les volumes dépendants détectés. Un démontage occupé interrompt la procédure sans forcer. Si le bureau remonte constamment les partitions, désactiver temporairement le montage automatique. Ne pas changer de carte pendant la préparation.
+
+Il demande un accès exclusif pour écrire l'image, compare les octets relus, agrandit la partition 2 avec `growpart` puis ext4 avec `resize2fs`. Il contrôle ext4 hors ligne avant et après l'agrandissement et compare les deux versions de `/etc/passwd`. En cas d'échec, ne pas démarrer sur une carte partiellement préparée. Après vérification, le script tente une éjection automatique. Attendre « Carte vérifiée et éjectée » avant le retrait. Si l’éjection automatique est indisponible, éjecter manuellement depuis le bureau. Pour préparer la carte suivante, vérifier de nouveau son nom et sa capacité puis relancer le script.
 
 ### 3. Premier démarrage sur le Raspberry Pi
 
