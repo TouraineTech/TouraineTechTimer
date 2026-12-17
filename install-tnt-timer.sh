@@ -215,7 +215,7 @@ update_system() {
   # Mise à jour complète de la version actuelle de Raspberry Pi OS (pas de changement de distribution).
   # Ne pas supprimer automatiquement de paquets ; si nécessaire, examiner la situation manuellement.
   apt-get "${apt_options[@]}" -y --no-remove dist-upgrade
-  apt-get "${apt_options[@]}" -y --no-remove install chromium labwc kanshi lightdm rpd-wayland-core openssh-server wlr-randr network-manager
+  apt-get "${apt_options[@]}" -y --no-remove install chromium labwc kanshi lightdm "$desktop_package" openssh-server wlr-randr network-manager
   dpkg-query -W >/dev/null
   apt-get "${apt_options[@]}" check
   audit=$(dpkg --audit)
@@ -228,14 +228,29 @@ update_system() {
 
 # Contrôler le stockage avant de créer les sauvegardes et de modifier le système.
 check_storage
+# Les paquets et noms de session Labwc diffèrent selon Raspberry Pi OS.
+os_codename=$( . /etc/os-release; printf '%s' "${VERSION_CODENAME:-}" )
+case "$os_codename" in
+  bookworm) desktop_package=raspberrypi-ui-mods; desktop_session=LXDE-pi-labwc ;;
+  trixie)   desktop_package=rpd-wayland-core; desktop_session=rpd-labwc ;;
+  *) die "Version Raspberry Pi OS non prise en charge : $os_codename" ;;
+esac
 # Dossier privé : les sauvegardes incluent potentiellement des identifiants Wi-Fi.
 install -d -m 700 "$BACKUP"
-cp -a --parents /boot/firmware/config.txt /boot/firmware/cmdline.txt "$BACKUP"
+# Éviter cp -a --parents avec les chemins absolus (Coreutils 9.1, Bookworm).
+backup_file() {
+  local source_file=$1
+  mkdir -p -- "$BACKUP${source_file%/*}"
+  cp -a -- "$source_file" "$BACKUP$source_file"
+}
+
+backup_file /boot/firmware/config.txt
+backup_file /boot/firmware/cmdline.txt
 export DEBIAN_FRONTEND=noninteractive
 prepare_dpkg
 update_system
 check_storage
-for f in /usr/share/wayland-sessions/rpd-labwc.desktop /usr/share/dispsetup.sh; do
+for f in "/usr/share/wayland-sessions/$desktop_session.desktop" /usr/share/dispsetup.sh; do
   [[ -f $f ]] || { echo "Composant Raspberry Pi OS absent: $f"; exit 1; }
 done
 command -v raspi-config >/dev/null
@@ -299,27 +314,27 @@ else
 fi
 
 for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/99-tnt-timer.conf "$HOME_DIR/.config/labwc/autostart" "$HOME_DIR/.config/kanshi/config"; do
-  if [[ -e $f ]]; then cp -a --parents "$f" "$BACKUP"; fi
+  if [[ -e $f ]]; then backup_file "$f"; fi
 done
 mkdir -p /etc/lightdm/lightdm.conf.d
 cat > /etc/lightdm/lightdm.conf.d/99-tnt-timer.conf <<EOF
 [Seat:*]
 greeter-session=pi-greeter-labwc
 greeter-hide-users=false
-user-session=rpd-labwc
+user-session=$desktop_session
 display-setup-script=/usr/share/dispsetup.sh
 autologin-user=$USER_NAME
 autologin-user-timeout=0
-autologin-session=rpd-labwc
+autologin-session=$desktop_session
 EOF
 # Le fichier principal a priorité sur les fragments : conserver ses autres réglages.
-python3 - "$USER_NAME" <<'PY'
+python3 - "$USER_NAME" "$desktop_session" <<'PY'
 import configparser,sys,pathlib
 p=pathlib.Path('/etc/lightdm/lightdm.conf')
 c=configparser.ConfigParser(interpolation=None,strict=False)
 c.read(p)
 if not c.has_section('Seat:*'): c.add_section('Seat:*')
-c['Seat:*'].update({'greeter-session':'pi-greeter-labwc','greeter-hide-users':'false','user-session':'rpd-labwc','display-setup-script':'/usr/share/dispsetup.sh','autologin-user':sys.argv[1],'autologin-user-timeout':'0','autologin-session':'rpd-labwc'})
+c['Seat:*'].update({'greeter-session':'pi-greeter-labwc','greeter-hide-users':'false','user-session':sys.argv[2],'display-setup-script':'/usr/share/dispsetup.sh','autologin-user':sys.argv[1],'autologin-user-timeout':'0','autologin-session':sys.argv[2]})
 with p.open('w') as f: c.write(f)
 PY
 install -d -o "$USER_NAME" -g "$GROUP" "$HOME_DIR/.config/labwc" "$HOME_DIR/.config/kanshi"
