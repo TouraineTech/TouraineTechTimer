@@ -73,3 +73,7 @@ fastlane/Preview.html
 fastlane/screenshots
 fastlane/test_output
 fastlane/readme.md
+
+# Configuration privée des cartes TouraineTech (clé WPA2 et empreinte utilisateur)
+tnt-timer.txt
+tnt-timer.txt.*

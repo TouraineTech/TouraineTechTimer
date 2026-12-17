@@ -27,20 +27,39 @@ La configuration de référence est un Raspberry Pi 4 avec Raspberry Pi OS **Boo
 Prévoir 9 Gio libres dans `/var/tmp`, un lecteur USB amovible et une carte de 32 Go. Installer les outils une fois, puis repérer la carte par comparaison avant et après insertion.
 
 ```bash
-sudo apt install curl coreutils diffutils util-linux xz-utils cloud-guest-utils parted e2fsprogs udev python3 mount eject
+sudo apt install curl coreutils diffutils util-linux xz-utils cloud-guest-utils parted e2fsprogs udev python3 mount eject openssl
 lsblk -e 7 -o NAME,SIZE,MODEL,SERIAL,TRAN,RM,MOUNTPOINTS
 ```
 
 Le script accepte uniquement un disque entier `/dev/sdX` USB amovible (RM=1), inscriptible, de 8 à 64 Go décimaux avec secteurs de 512 octets. Ces filtres ne distinguent pas une carte d'une clé USB. Vérifier la cible à chaque insertion. Ne jamais choisir le disque système.
 
-### 2. Écrire et agrandir la carte
+### 2. Créer le profil partagé une seule fois
 
-Dans cet exemple, la carte est `/dev/sda`. Adapter le nom du disque. Fermer les fichiers et terminaux ouverts sur la carte. **Laisser la carte insérée, même si bootfs est monté.** Si le lecteur indique `0B` ou `No medium found`, retirer puis réinsérer la carte ou rebrancher le lecteur. Vérifier de nouveau le nom et la taille avec `lsblk` avant de relancer.
+Depuis le dossier de travail sur le PC Ubuntu, télécharger le script puis lancer la création du profil **sans sudo**. Aucune carte n’est nécessaire à cette étape.
 
 ```bash
+mkdir -p ~/Téléchargements/tnt-diagnostic
+cd ~/Téléchargements/tnt-diagnostic
 curl -fSL https://raw.githubusercontent.com/TouraineTech/TouraineTechTimer/master/prepare-tnt-sd.sh -o prepare-tnt-sd.sh &&
-  sudo bash prepare-tnt-sd.sh /dev/sda
+  bash prepare-tnt-sd.sh --init-config
 ```
+
+Entrée accepte le compte `tourainetech` et le SSID WPA2 `TouraineTech`. Saisir et confirmer les deux mots de passe, masqués à l’écran (compte de 12 à 128 octets, Wi-Fi de 8 à 63 octets). Utiliser deux mots de passe différents. Le SSID accepte lettres ASCII, chiffres, espaces internes, points, tirets et tirets bas. Le pays Wi-Fi est FR, le clavier français, la langue fr_FR.UTF-8 et le fuseau Europe/Paris.
+
+Le profil **`tnt-timer.txt` est lu dans le répertoire courant**, même quand le script se trouve dans `/tmp`. Il contient quatre champs de texte (`USER`, `PASSWORD_HASH`, `SSID`, `WIFI_PSK`) sans exécuter de code shell. Les mots de passe en clair ne sont pas enregistrés. La clé dérivée WPA2 permet de rejoindre le réseau. Garder ce fichier privé (mode 600), hors des dossiers partagés et des sauvegardes publiques. Tous les timers préparés avec lui partagent les mêmes identifiants SSH. Il est ignoré par Git et conservé après chaque carte. Pour changer le SSID ou les identifiants, déplacer le fichier hors du dossier et recréer le profil. Ne pas modifier le SSID seul, car la clé en dépend.
+
+### 3. Préparer une carte par timer
+
+Dans cet exemple, la carte est `/dev/sda`. Vérifier le disque à chaque insertion et adapter son nom. Fermer les fichiers et terminaux ouverts sur la carte. **Laisser la carte insérée, même si bootfs est monté.** Si le lecteur indique `0B`, réinsérer la carte ou rebrancher le lecteur puis vérifier de nouveau son nom et sa taille.
+
+```bash
+lsblk -e 7 -o NAME,SIZE,MODEL,SERIAL,TRAN,RM,MOUNTPOINTS
+sudo bash prepare-tnt-sd.sh /dev/sda TNTTimer3
+```
+
+Donner un nom unique à chaque timer. Le second argument active l’installation automatique. **Sans ce nom**, le script conserve la préparation standard avec assistant graphique, sans utiliser le profil ni installer le kiosque. En mode automatique, un profil absent ou incorrect interrompt la préparation avant effacement.
+
+Le script copie sur la carte [l’installateur validé sur TNTTimer2](https://github.com/TouraineTech/TouraineTechTimer/blob/56e569721ba077e5823855585a083d8c3f70b20e/install-tnt-timer.sh). Une copie locale identique est acceptée. À défaut, il télécharge cette révision et vérifie son SHA256 avant le flashage. Toute évolution de cette version doit être intégrée explicitement au script de préparation.
 
 Le script utilise `2026-12-16-raspios-bookworm-arm64.img.xz` dans le dossier courant si elle existe, sinon il télécharge [l'archive officielle](https://downloads.raspberrypi.com/raspios_oldstable_arm64/images/raspios_oldstable_arm64-2026-12-16/2026-12-16-raspios-bookworm-arm64.img.xz). Il vérifie son SHA256 et la taille décompressée avant de demander de saisir `EFFACER /dev/sda` (adapter au disque). Les fichiers temporaires sont supprimés à la sortie.
 
@@ -48,9 +67,28 @@ Après confirmation uniquement, le script démonte les partitions du disque sél
 
 Il demande un accès exclusif pour écrire l'image, compare les octets relus, agrandit la partition 2 avec `growpart` puis ext4 avec `resize2fs`. Il contrôle ext4 hors ligne avant et après l'agrandissement et compare les deux versions de `/etc/passwd`. En cas d'échec, ne pas démarrer sur une carte partiellement préparée. Après vérification, le script tente une éjection automatique. Attendre « Carte vérifiée et éjectée » avant le retrait. Si l’éjection automatique est indisponible, éjecter manuellement depuis le bureau. Pour préparer la carte suivante, vérifier de nouveau son nom et sa capacité puis relancer le script.
 
-### 3. Premier démarrage sur le Raspberry Pi
+### 4. Premier démarrage automatique
 
-Insérer la carte, brancher l'écran et un clavier, puis démarrer. Dans l'assistant, choisir la langue, le clavier, créer le compte `tourainetech` avec son mot de passe et configurer Internet. Pour installer à distance, activer SSH dans l'interface graphique ou via `sudo raspi-config` (Interface Options → SSH), puis relever l'adresse avec `hostname -I`. Sinon, utiliser un terminal sur le Pi. Vérifier que le bureau revient après un redémarrage avant d'installer le kiosque.
+Allumer le hotspot de la régie et vérifier son accès Internet. Insérer la carte dans le Pi 4 et brancher le courant. Aucun clavier n’est prévu en mode automatique. Laisser le Pi travailler même si le bureau ou un écran de connexion apparaît pendant la mise à jour.
+
+1. Bookworm applique `userconf.txt` et le marqueur `ssh`. La carte contient déjà le nom du timer et un profil NetworkManager WPA2 privé.
+2. Le service `tnt-firstboot.service` configure les paramètres français, active le Wi-Fi et attend environ dix minutes au maximum que le dépôt Debian soit accessible en HTTPS. Ethernet peut aussi servir pour les mises à jour.
+3. Il lance le script embarqué, configure la session automatique et Chromium, puis crée `/var/lib/tnt-timer/done` avant un seul redémarrage. Vérifier ensuite l’affichage du timer, sa rotation et SSH.
+
+**En cas d’échec**, le service ne redémarre pas le Pi. Sans marqueur de succès, une nouvelle tentative aura lieu au prochain démarrage. En cas de Wi-Fi indisponible, brancher un câble Ethernet et relever l’IP sur le routeur. Pour suivre l’installation ou la relancer après correction, adapter le nom du timer et du compte.
+
+```bash
+ssh tourainetech@TNTTimer3.local
+sudo systemctl status tnt-firstboot.service --no-pager
+sudo journalctl -u tnt-firstboot.service -b --no-pager
+sudo tail -f /var/log/tnt-firstboot.log
+```
+
+Quitter le suivi avec Ctrl+C. Une fois la cause corrigée, **uniquement si le service a échoué**, lancer `sudo systemctl start tnt-firstboot.service`. Après succès, le marqueur empêche une nouvelle installation. Pour les mises à jour ultérieures, utiliser la procédure manuelle. Éviter de lancer deux installations simultanées.
+
+### Variante sans personnalisation
+
+Avec `sudo bash prepare-tnt-sd.sh /dev/sda`, configurer l’utilisateur, le clavier et Internet via l’assistant du Pi. Pour installer à distance, activer SSH dans `sudo raspi-config` (Interface Options → SSH), puis suivre l’installation manuelle ci-dessous.
 
 ## Prérequis sur le Raspberry Pi
 
@@ -62,7 +100,7 @@ Insérer la carte, brancher l'écran et un clavier, puis démarrer. Dans l'assis
 - Au minimum 1 Gio d’espace libre et 10 000 inodes disponibles sur le système de fichiers de `/var/lib/dpkg` ; prévoir davantage pour les mises à jour.
 - Alimentation stable et carte SD en bon état.
 
-## Installation du kiosque sur le Raspberry Pi
+## Installation manuelle du kiosque sur le Raspberry Pi
 
 Depuis le terminal du Raspberry Pi ou une session SSH, exécuter :
 
@@ -274,7 +312,7 @@ Ces sauvegardes peuvent contenir des secrets Wi-Fi : les conserver sur le Raspbe
 
 Le script ne réalise pas de réparation du système de fichiers monté, ne répare pas une carte SD physiquement endommagée et ne garantit pas la récupération de tous les paquets si la base dpkg a été restaurée depuis une sauvegarde ancienne.
 
-La restauration de dpkg a été testée sur des bases de test saines et corrompues, avec sauvegardes ordinaires et compressées. L’installation du kiosque a été validée sur TNTTimer2 sous Bookworm. Vérifier chaque carte après redémarrage avant déploiement.
+La restauration de dpkg a été testée sur des bases de test saines et corrompues, avec sauvegardes ordinaires et compressées. L’installation du kiosque a été validée sur TNTTimer2 sous Bookworm. La personnalisation automatique et le service de premier démarrage ont été testés en simulation. Valider sur une première carte avant de préparer la série.
 
 ## Projet
 
