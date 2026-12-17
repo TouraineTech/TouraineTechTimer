@@ -16,17 +16,51 @@ Timer de conférence TouraineTech basé sur un Raspberry Pi avec écran tactile,
 - Réparation des paquets et mise à jour complète de Raspberry Pi OS avant la configuration du timer.
 - Sauvegarde des fichiers de configuration modifiés.
 
-## Prérequis
+## Préparer une carte microSD sur le PC Ubuntu
 
-- Raspberry Pi avec Raspberry Pi OS Desktop récent utilisant labwc, notamment Trixie (Debian 13). Les composants nécessaires doivent être disponibles dans les dépôts de la version installée.
+La configuration de référence est un Raspberry Pi 4 avec Raspberry Pi OS **Bookworm Desktop 64 bits du 16 décembre 2026**. Sur TNTTimer2, après agrandissement hors ligne, le bureau, le kiosque et SSH ont fonctionné après redémarrage. Cette procédure manuelle a servi de modèle à [prepare-tnt-sd.sh](prepare-tnt-sd.sh). La cause des corruptions observées lors de certains premiers démarrages reste inconnue.
+
+**Cette étape efface entièrement le support sélectionné.** La réserver aux nouvelles installations. Pour mettre à jour un timer existant, passer directement à la section Mise à jour.
+
+### 1. Identifier la carte sur le PC
+
+Prévoir 9 Gio libres dans `/var/tmp`, un lecteur USB amovible et une carte de 32 Go. Installer les outils une fois, puis repérer la carte par comparaison avant et après insertion.
+
+```bash
+sudo apt install curl coreutils diffutils util-linux xz-utils cloud-guest-utils parted e2fsprogs udev
+lsblk -e 7 -o NAME,SIZE,MODEL,SERIAL,TRAN,RM,MOUNTPOINTS
+```
+
+Le script accepte uniquement un disque entier `/dev/sdX` USB amovible (RM=1), inscriptible, de 8 à 64 Go décimaux avec secteurs de 512 octets. Ces filtres ne distinguent pas une carte d'une clé USB. Vérifier la cible à chaque insertion. Ne jamais choisir le disque système.
+
+### 2. Écrire et agrandir la carte
+
+Dans cet exemple uniquement, la carte est `/dev/sda`. Adapter le nom du disque. Démonter uniquement ses partitions montées, par exemple `sudo umount /dev/sda1` pour bootfs. Si le bureau remonte la carte pendant la préparation, désactiver le montage automatique pour la durée de l'opération et recommencer.
+
+```bash
+curl -fSL https://raw.githubusercontent.com/TouraineTech/TouraineTechTimer/master/prepare-tnt-sd.sh -o prepare-tnt-sd.sh &&
+  sudo bash prepare-tnt-sd.sh /dev/sda
+```
+
+Le script utilise `2026-12-16-raspios-bookworm-arm64.img.xz` dans le dossier courant si elle existe, sinon il télécharge [l'archive officielle](https://downloads.raspberrypi.com/raspios_oldstable_arm64/images/raspios_oldstable_arm64-2026-12-16/2026-12-16-raspios-bookworm-arm64.img.xz). Il vérifie son SHA256 et la taille décompressée avant de demander de saisir `EFFACER /dev/sda` (adapter au disque). Les fichiers temporaires sont supprimés à la sortie.
+
+Il écrit l'image, compare les octets relus, agrandit la partition 2 avec `growpart` puis ext4 avec `resize2fs`. Il contrôle ext4 hors ligne avant et après l'agrandissement et compare les deux versions de `/etc/passwd`. En cas d'échec, ne pas démarrer sur une carte partiellement préparée. Après le message « Carte vérifiée », éjecter la carte proprement.
+
+### 3. Premier démarrage sur le Raspberry Pi
+
+Insérer la carte, brancher l'écran et un clavier, puis démarrer. Dans l'assistant, choisir la langue, le clavier, créer le compte `tourainetech` avec son mot de passe et configurer Internet. Pour installer à distance, activer SSH dans l'interface graphique ou via `sudo raspi-config` (Interface Options → SSH), puis relever l'adresse avec `hostname -I`. Sinon, utiliser un terminal sur le Pi. Vérifier que le bureau revient après un redémarrage avant d'installer le kiosque.
+
+## Prérequis sur le Raspberry Pi
+
+- Raspberry Pi OS Desktop avec Labwc. Le script sélectionne `raspberrypi-ui-mods` et `LXDE-pi-labwc` sur Bookworm, `rpd-wayland-core` et `rpd-labwc` sur Trixie. La préparation automatisée produit uniquement une carte Bookworm.
 - Écran tactile compatible avec la configuration DSI prévue.
-- Compte utilisateur `tourainetech`, créé avec Raspberry Pi Imager.
+- Compte utilisateur `tourainetech`, créé au premier démarrage ou avec Raspberry Pi Imager.
 - Connexion Internet initiale pour télécharger le script et les paquets (Ethernet recommandé).
 - Partition `/boot/firmware` montée avec des fichiers `config.txt` et `cmdline.txt` non vides.
 - Au minimum 1 Gio d’espace libre et 10 000 inodes disponibles sur le système de fichiers de `/var/lib/dpkg` ; prévoir davantage pour les mises à jour.
 - Alimentation stable et carte SD en bon état.
 
-## Installation
+## Installation du kiosque sur le Raspberry Pi
 
 Depuis le terminal du Raspberry Pi ou une session SSH, exécuter :
 
@@ -128,6 +162,21 @@ sudo TNT_WIFI_SSID=TouraineTech-Test bash /tmp/install-tnt-timer.sh TNTTimer2
 
 Pour une installation automatisée, fournir `TNT_WIFI_PASSWORD` via un environnement root sécurisé. Ne pas inscrire le mot de passe dans le dépôt ou dans une commande conservée dans l'historique du terminal.
 
+## Contrôle après redémarrage
+
+Vérifier le lancement du timer en plein écran, la rotation, l'absence de demande de mot de passe et la reconnexion au hotspot. Sur le Pi, contrôler le nom choisi, les services, l'alimentation, les paquets et les messages du noyau.
+
+```bash
+hostname
+systemctl --failed
+vcgencmd get_throttled
+sudo dpkg --audit
+sudo apt-get check
+sudo dmesg | grep -Ei 'EXT4-fs (error|warning)|I/O error|mmc.*(error|timeout)'
+```
+
+Résultats attendus sur le Pi 4 de référence : aucun service en échec, `throttled=0x0`, audit silencieux, contrôle APT sans erreur et aucune ligne de stockage correspondante. Ces vérifications portent sur le démarrage courant.
+
 ## Administration et dépannage
 
 ### Vérifier le réseau
@@ -223,7 +272,7 @@ Ces sauvegardes peuvent contenir des secrets Wi-Fi : les conserver sur le Raspbe
 
 Le script ne réalise pas de réparation du système de fichiers monté, ne répare pas une carte SD physiquement endommagée et ne garantit pas la récupération de tous les paquets si la base dpkg a été restaurée depuis une sauvegarde ancienne.
 
-La restauration de dpkg a été testée sur des bases de test saines et corrompues, avec sauvegardes ordinaires et compressées. L'installation complète doit être validée sur un Raspberry Pi avant un déploiement sur tous les timers.
+La restauration de dpkg a été testée sur des bases de test saines et corrompues, avec sauvegardes ordinaires et compressées. L’installation du kiosque a été validée sur TNTTimer2 sous Bookworm. Vérifier chaque carte après redémarrage avant déploiement.
 
 ## Projet
 
