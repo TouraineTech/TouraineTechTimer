@@ -316,7 +316,13 @@ TNT_USER=$(cat username)
 export SUDO_USER="$TNT_USER" DEBIAN_FRONTEND=noninteractive
 [[ $(id -u "$TNT_USER") == 1000 ]] || { echo "Compte initial non configuré."; exit 1; }
 systemctl enable --now ssh
-raspi-config nonint do_wifi_country FR
+# Sur Bookworm, la notification finale au panneau graphique peut échouer
+# sans bus de session. Ne poursuivre qu'après vérification du réglage.
+if ! raspi-config nonint do_wifi_country FR; then
+  grep -Eq '(^|[[:space:]])cfg80211[.]ieee80211_regdom=FR([[:space:]]|$)' /boot/firmware/cmdline.txt
+  iw reg set FR
+  echo "Pays Wi-Fi FR enregistré et réappliqué sans session graphique."
+fi
 nmcli radio wifi on
 timedatectl set-timezone Europe/Paris
 raspi-config nonint do_configure_keyboard fr
